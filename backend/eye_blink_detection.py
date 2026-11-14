@@ -1,146 +1,137 @@
 
-import cv2
-import mediapipe as mp
-import numpy as np
 import math
+import cv2
 
-# MediaPipe FaceMesh
-mp_face_mesh = mp.solutions.face_mesh
-mp_drawing = mp.solutions.drawing_utils
 
-# Eye landmark indexes
+# MediaPipe eye landmark indexes
 LEFT_EYE = [33, 160, 158, 133, 153, 144]
 RIGHT_EYE = [362, 385, 387, 263, 373, 380]
 
-# Settings
+# Refined FaceMesh iris landmark indexes
+LEFT_IRIS = [468, 469, 470, 471, 472]
+RIGHT_IRIS = [473, 474, 475, 476, 477]
+
 EAR_THRESHOLD = 0.21
 MIN_CLOSED_FRAMES = 2
 
-blink_count = 0
-closed_frames = 0
-eyes_closed = False
 
+class EyeDetector:
+    def __init__(self):
+        self.face_states = {}
 
-def calculate_ear(landmarks, eye_indices, width, height):
-    """Calculate Eye Aspect Ratio (EAR)."""
-    points = []
+    def calculate_ear(self, eye_points):
+        if len(eye_points) != 6:
+            return 0.0
 
-    for index in eye_indices:
-        landmark = landmarks[index]
-        points.append((
-            int(landmark.x * width),
-            int(landmark.y * height)
-        ))
+        vertical_1 = math.dist(eye_points[1], eye_points[5])
+        vertical_2 = math.dist(eye_points[2], eye_points[4])
+        horizontal = math.dist(eye_points[0], eye_points[3])
 
-    # Vertical eye distances
-    vertical_1 = math.dist(points[1], points[5])
-    vertical_2 = math.dist(points[2], points[4])
+        if horizontal == 0:
+            return 0.0
 
-    # Horizontal eye distance
-    horizontal = math.dist(points[0], points[3])
+        return (vertical_1 + vertical_2) / (2.0 * horizontal)
 
-    if horizontal == 0:
-        return 0.0
+    def process(self, face_id, landmarks, width, height):
+        if face_id not in self.face_states:
+            self.face_states[face_id] = {
+                "blink_count": 0,
+                "closed_frames": 0,
+                "eyes_closed": False,
+            }
 
-    return (vertical_1 + vertical_2) / (2.0 * horizontal)
+        state = self.face_states[face_id]
 
+        def get_points(indices):
+            result = []
 
-cap = cv2.VideoCapture(0)
+            for index in indices:
+                if index >= len(landmarks):
+                    continue
 
-if not cap.isOpened():
-    print("ERROR: Could not open webcam.")
-    raise SystemExit
+                landmark = landmarks[index]
 
-with mp_face_mesh.FaceMesh(
-    max_num_faces=1,
-    refine_landmarks=True,
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5
-) as face_mesh:
+                x = max(0, min(width - 1, int(landmark.x * width)))
+                y = max(0, min(height - 1, int(landmark.y * height)))
 
-    while True:
-        success, frame = cap.read()
+                result.append([x, y])
 
-        if not success:
-            print("Could not read webcam frame.")
-            break
+            return result
 
-        # Mirror the webcam image
-        frame = cv2.flip(frame, 1)
+        left_eye = get_points(LEFT_EYE)
+        right_eye = get_points(RIGHT_EYE)
 
-        height, width = frame.shape[:2]
+        left_iris = get_points(LEFT_IRIS)
+        right_iris = get_points(RIGHT_IRIS)
 
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = face_mesh.process(rgb)
+        left_ear = self.calculate_ear(left_eye)
+        right_ear = self.calculate_ear(right_eye)
 
-        status = "Face not detected"
+        ear = (left_ear + right_ear) / 2.0
 
-        if results.multi_face_landmarks:
-            landmarks = results.multi_face_landmarks[0].landmark
+        # Blink detection
+        if ear < EAR_THRESHOLD:
+            state["closed_frames"] += 1
+            eye_status = "Eyes Closed"
+        else:
+            eye_status = "Eyes Open"
 
-            left_ear = calculate_ear(
-                landmarks, LEFT_EYE, width, height
-            )
-            right_ear = calculate_ear(
-                landmarks, RIGHT_EYE, width, height
-            )
+            if (
+                state["eyes_closed"]
+                and state["closed_frames"] >= MIN_CLOSED_FRAMES
+            ):
+                state["blink_count"] += 1
 
-            ear = (left_ear + right_ear) / 2.0
+            state["closed_frames"] = 0
 
-            # Mark the eye landmarks
-            for index in LEFT_EYE + RIGHT_EYE:
-                point = landmarks[index]
-                x = int(point.x * width)
-                y = int(point.y * height)
-                cv2.circle(frame, (x, y), 2, (0, 255, 0), -1)
+        state["eyes_closed"] = ear < EAR_THRESHOLD
 
-            if ear < EAR_THRESHOLD:
-                closed_frames += 1
-                status = "Eyes closed"
-            else:
-                status = "Eyes open"
+        return {
+            "ear": round(float(ear), 3),
+            "eye_status": eye_status,
+            "blink_count": state["blink_count"],
+            "eye_points": {
+                "left_eye": left_eye,
+                "right_eye": right_eye,
+                "left_iris": left_iris,
+                "right_iris": right_iris,
+            },
+        }
 
-                # Count a blink after eyes reopen
-                if (
-                    eyes_closed
-                    and closed_frames >= MIN_CLOSED_FRAMES
-                ):
-                    blink_count += 1
+    @staticmethod
+    def draw_eye_grid(frame, eye_data):
+        """Draw eye contours and iris points on an OpenCV frame."""
 
-                closed_frames = 0
+        if not eye_data:
+            return frame
 
-            eyes_closed = ear < EAR_THRESHOLD
+        eye_points = eye_data.get("eye_points", {})
 
-            cv2.putText(
-                frame,
-                f"EAR: {ear:.3f}",
-                (20, 40),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7, (255, 255, 0), 2
-            )
+        for key in ("left_eye", "right_eye"):
+            points = eye_points.get(key, [])
 
-        cv2.putText(
-            frame,
-            f"Status: {status}",
-            (20, 75),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7, (0, 255, 0), 2
-        )
+            if len(points) != 6:
+                continue
 
-        cv2.putText(
-            frame,
-            f"Blink count: {blink_count}",
-            (20, 110),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7, (0, 255, 255), 2
-        )
+            # Connect eye contour points
+            for i in range(len(points)):
+                p1 = tuple(points[i])
+                p2 = tuple(points[(i + 1) % len(points)])
 
-        cv2.imshow("Eye Blink Detection - Press Q to Quit", frame)
+                cv2.line(frame, p1, p2, (0, 255, 0), 1)
 
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
+            for point in points:
+                cv2.circle(
+                    frame, tuple(point), 3, (0, 255, 255), -1
+                )
 
-cap.release()
-cv2.destroyAllWindows()
+        for key in ("left_iris", "right_iris"):
+            for point in eye_points.get(key, []):
+                cv2.circle(
+                    frame, tuple(point), 2, (255, 0, 255), -1
+                )
 
-print("Total blinks detected:", blink_count)
+        return frame
+
+    def remove_face(self, face_id):
+        self.face_states.pop(face_id, None)
