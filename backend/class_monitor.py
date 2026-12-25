@@ -14,7 +14,7 @@ from attention_score import ClassroomAttentionScorer
 # =========================================================
 
 YOLO_MODEL = "yolo11n.pt"
-PERSON_CONFIDENCE = 0.25
+PERSON_CONFIDENCE = 0.60
 
 YAW_THRESHOLD = 25.0
 PITCH_THRESHOLD = 25.0
@@ -398,6 +398,13 @@ def analyze_classroom_frame(frame):
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     mesh_results = face_mesh.process(rgb)
 
+    print("CLASS MONITOR FRAME:", frame.shape)
+    print(
+    "CLASS MONITOR MEDIAPIPE FACES:",
+    len(mesh_results.multi_face_landmarks or [])
+     )
+    print("CLASS MONITOR YOLO PEOPLE:", yolo_people_detected)
+    
     faces = []
     matched_person_indices = set()
 

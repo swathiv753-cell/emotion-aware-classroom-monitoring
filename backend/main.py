@@ -14,6 +14,7 @@ from class_monitor import (
     analyze_classroom_frame,
     reset_classroom_tracking
 )
+
 from udl_recommendations import get_udl_recommendations
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -593,7 +594,8 @@ def detect_emotions(frame):
 
     # Detect actual face locations with MediaPipe.
     head_directions = detect_head_directions(frame)
-
+    print("MAIN MEDIAPIPE FACE COUNT:", len(head_directions))
+    print("MAIN FRAME SHAPE:", frame.shape)
     # Run DeepFace emotion detection.
     results = DeepFace.analyze(
         img_path=frame,
@@ -1148,7 +1150,7 @@ async def analyze_media(file: UploadFile = File(...)):
 
                 udl_recommendations=get_udl_recommendations(
                     best_faces,
-                    attention_percentage=vedieo_attention_percentage
+                    attention_percentage=video_attention_percentage
                 ),
                 
 
