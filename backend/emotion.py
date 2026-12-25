@@ -1,4 +1,9 @@
 import cv2
+import logging
+import torch
+import numpy as np
+
+logger = logging.getLogger(__name__)
 from deepface import DeepFace
 
 

@@ -1,47 +1,45 @@
-import json
-from pathlib import Path
 
-import cv2
+import logging
+import torch
 import numpy as np
-import tensorflow as tf
+from hsemotion.facial_emotions import HSEmotionRecognizer
 
-# Project paths
-BASE_DIR = Path(__file__).resolve().parent.parent
-MODEL_PATH = BASE_DIR / "models" / "best_emotion_model.keras"
-LABELS_PATH = BASE_DIR / "models" / "class_names.json"
+logger = logging.getLogger(__name__)
 
-# Load the model and labels once
-model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+# Allow loading the trusted HSEmotion checkpoint
+_original_torch_load = torch.load
 
-with open(LABELS_PATH, "r", encoding="utf-8") as file:
-    CLASS_NAMES = json.load(file)
+def compatible_torch_load(*args, **kwargs):
+    kwargs.setdefault("weights_only", False)
+    return _original_torch_load(*args, **kwargs)
 
+torch.load = compatible_torch_load
 
-def predict_emotion(face_bgr):
-    """
-    Predict an emotion from a face crop.
-    face_bgr: face image cropped from an OpenCV BGR frame.
-    Returns the predicted label and confidence percentage.
-    """
-    if face_bgr is None or face_bgr.size == 0:
-        return "Unknown", 0.0
+# Load the model once
+emotion_model = HSEmotionRecognizer(
+    model_name="enet_b0_8_best_afew",
+    device="cpu"
+)
 
-    # Convert OpenCV BGR to RGB
-    face_rgb = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2RGB)
+def predict_emotion(face_crop):
+    if face_crop is None or face_crop.size == 0:
+        print("ERROR: Empty face crop")
+        return "unknown", 0.0
 
-    # Match the 224x224 training image size
-    face_rgb = cv2.resize(face_rgb, (224, 224))
+    try:
+        print("Face crop shape:", face_crop.shape)
 
-    # Match training preprocessing: scale pixels to [-1, 1]
-    image = face_rgb.astype(np.float32)
-    image = image / 127.5 - 1.0
-    image = np.expand_dims(image, axis=0)
+        emotion, scores = emotion_model.predict_emotions(
+            face_crop,
+            logits=False
+        )
 
-    # Predict
-    probabilities = model.predict(image, verbose=0)[0]
-    best_index = int(np.argmax(probabilities))
+        confidence = round(float(np.max(scores)) * 100, 2)
 
-    emotion = CLASS_NAMES[best_index]
-    confidence = float(probabilities[best_index] * 100.0)
+        print("HSEmotion result:", emotion, confidence)
 
-    return emotion, confidence
+        return str(emotion).lower(), confidence
+
+    except Exception as e:
+        print("HSEmotion ERROR:", repr(e))
+        return "unknown", 0.0

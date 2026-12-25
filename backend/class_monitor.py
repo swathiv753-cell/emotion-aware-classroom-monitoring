@@ -1,3 +1,4 @@
+
 import cv2
 import math
 import time
@@ -5,6 +6,7 @@ import numpy as np
 
 import mediapipe as mp
 from ultralytics import YOLO
+from attention_score import ClassroomAttentionScorer
 
 
 # =========================================================
@@ -12,7 +14,7 @@ from ultralytics import YOLO
 # =========================================================
 
 YOLO_MODEL = "yolo11n.pt"
-PERSON_CONFIDENCE = 0.35
+PERSON_CONFIDENCE = 0.25
 
 YAW_THRESHOLD = 25.0
 PITCH_THRESHOLD = 25.0
@@ -24,6 +26,11 @@ DROWSY_SECONDS = 2.0
 YAWN_MOUTH_RATIO = 0.65
 YAWN_SECONDS = 1.5
 
+MIN_FACE_WIDTH = 20
+MIN_FACE_HEIGHT = 20
+
+REQUIRE_FACE_INSIDE_PERSON = True
+
 
 # =========================================================
 # INITIALIZE MODELS
@@ -32,6 +39,9 @@ YAWN_SECONDS = 1.5
 print("Loading YOLO model...")
 yolo_model = YOLO(YOLO_MODEL)
 
+print("Loading attention scorer...")
+attention_scorer = ClassroomAttentionScorer(alpha=0.2)
+
 print("Initializing MediaPipe FaceMesh...")
 
 mp_face_mesh = mp.solutions.face_mesh
@@ -39,7 +49,8 @@ face_mesh = mp_face_mesh.FaceMesh(
     static_image_mode=False,
     max_num_faces=20,
     refine_landmarks=True,
-    min_detection_confidence=0.5
+    min_detection_confidence=0.4,
+    min_tracking_confidence=0.4
 )
 
 
@@ -80,6 +91,13 @@ yawn_start = {}
 def reset_classroom_tracking():
     eye_closed_start.clear()
     yawn_start.clear()
+    attention_scorer.previous_scores.clear()
+
+    if hasattr(yolo_model, "predictor") and yolo_model.predictor is not None:
+        trackers = getattr(yolo_model.predictor, "trackers", [])
+        for tracker in trackers:
+            if hasattr(tracker, "reset"):
+                tracker.reset()
 
 
 # =========================================================
@@ -114,6 +132,7 @@ def calculate_ear(landmarks, eye_indices, width, height):
 def calculate_eye_aspect_ratio(landmarks, width, height):
     left_ear = calculate_ear(landmarks, LEFT_EYE, width, height)
     right_ear = calculate_ear(landmarks, RIGHT_EYE, width, height)
+
     return (left_ear + right_ear) / 2.0
 
 
@@ -142,21 +161,34 @@ def calculate_mouth_ratio(landmarks, width, height):
 
 def estimate_head_direction(landmarks, width, height):
     image_points = np.array([
-        (landmarks[LANDMARKS["nose"]].x * width,
-         landmarks[LANDMARKS["nose"]].y * height),
-        (landmarks[LANDMARKS["chin"]].x * width,
-         landmarks[LANDMARKS["chin"]].y * height),
-        (landmarks[LANDMARKS["left_eye"]].x * width,
-         landmarks[LANDMARKS["left_eye"]].y * height),
-        (landmarks[LANDMARKS["right_eye"]].x * width,
-         landmarks[LANDMARKS["right_eye"]].y * height),
-        (landmarks[LANDMARKS["left_mouth"]].x * width,
-         landmarks[LANDMARKS["left_mouth"]].y * height),
-        (landmarks[LANDMARKS["right_mouth"]].x * width,
-         landmarks[LANDMARKS["right_mouth"]].y * height)
+        (
+            landmarks[LANDMARKS["nose"]].x * width,
+            landmarks[LANDMARKS["nose"]].y * height
+        ),
+        (
+            landmarks[LANDMARKS["chin"]].x * width,
+            landmarks[LANDMARKS["chin"]].y * height
+        ),
+        (
+            landmarks[LANDMARKS["left_eye"]].x * width,
+            landmarks[LANDMARKS["left_eye"]].y * height
+        ),
+        (
+            landmarks[LANDMARKS["right_eye"]].x * width,
+            landmarks[LANDMARKS["right_eye"]].y * height
+        ),
+        (
+            landmarks[LANDMARKS["left_mouth"]].x * width,
+            landmarks[LANDMARKS["left_mouth"]].y * height
+        ),
+        (
+            landmarks[LANDMARKS["right_mouth"]].x * width,
+            landmarks[LANDMARKS["right_mouth"]].y * height
+        )
     ], dtype=np.float64)
 
     focal_length = width
+
     camera_matrix = np.array([
         [focal_length, 0, width / 2],
         [0, focal_length, height / 2],
@@ -179,6 +211,7 @@ def estimate_head_direction(landmarks, width, height):
 
         rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
         angles, *_ = cv2.RQDecomp3x3(rotation_matrix)
+
         pitch, yaw, roll = angles
 
         if yaw < -YAW_THRESHOLD:
@@ -212,6 +245,7 @@ def update_eye_tracking(person_id, ear):
 
         closed_duration = now - eye_closed_start[person_id]
         eye_status = "Closed"
+
     else:
         eye_closed_start.pop(person_id, None)
         closed_duration = 0.0
@@ -222,6 +256,7 @@ def update_eye_tracking(person_id, ear):
             eye_status = "Partially Closed"
 
     is_drowsy = closed_duration >= DROWSY_SECONDS
+
     return eye_status, closed_duration, is_drowsy
 
 
@@ -235,12 +270,15 @@ def update_yawn_tracking(person_id, mouth_ratio):
     if mouth_ratio >= YAWN_MOUTH_RATIO:
         if person_id not in yawn_start:
             yawn_start[person_id] = now
+
         duration = now - yawn_start[person_id]
+
     else:
         yawn_start.pop(person_id, None)
         duration = 0.0
 
     possible_yawn = duration >= YAWN_SECONDS
+
     return possible_yawn, duration
 
 
@@ -278,6 +316,7 @@ def face_center(face_box):
 
 def match_person(face_box, person_boxes):
     center_x, center_y = face_center(face_box)
+
     matches = []
 
     for index, box in enumerate(person_boxes):
@@ -299,24 +338,43 @@ def match_person(face_box, person_boxes):
 # =========================================================
 
 def analyze_classroom_frame(frame):
+
     if frame is None:
         raise ValueError("Invalid video frame")
 
     height, width = frame.shape[:2]
 
-    # YOLO person detection
-    results = yolo_model.predict(
+    # -----------------------------------------------------
+    # 1. YOLO PERSON DETECTION + TRACKING
+    # -----------------------------------------------------
+
+    results = yolo_model.track(
         source=frame,
         conf=PERSON_CONFIDENCE,
         classes=[0],
+        persist=True,
+        tracker="bytetrack.yaml",
+        imgsz=960,
         verbose=False
     )
 
     person_boxes = []
+    person_track_ids = []
 
     if results and results[0].boxes is not None:
-        for box in results[0].boxes.xyxy.cpu().numpy():
+
+        boxes = results[0].boxes
+        xyxy_list = boxes.xyxy.cpu().numpy()
+
+        if boxes.id is not None:
+            track_ids = boxes.id.cpu().numpy().astype(int)
+        else:
+            track_ids = [-1] * len(xyxy_list)
+
+        for box, track_id in zip(xyxy_list, track_ids):
+
             x1, y1, x2, y2 = map(int, box)
+
             person_boxes.append((
                 max(0, x1),
                 max(0, y1),
@@ -324,93 +382,301 @@ def analyze_classroom_frame(frame):
                 min(height, y2)
             ))
 
-    total_people = len(person_boxes)
+            person_track_ids.append(int(track_id))
 
-    # MediaPipe face detection
+    yolo_people_detected = len(person_boxes)
+
+    active_track_ids = {
+        track_id for track_id in person_track_ids
+        if track_id != -1
+    }
+
+    # -----------------------------------------------------
+    # 2. MEDIAPIPE FACE DETECTION
+    # -----------------------------------------------------
+
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     mesh_results = face_mesh.process(rgb)
 
     faces = []
+    matched_person_indices = set()
 
     if mesh_results.multi_face_landmarks:
+
         for face_index, face_landmarks in enumerate(
             mesh_results.multi_face_landmarks
         ):
+
             landmarks = face_landmarks.landmark
-            face_box = get_face_box(landmarks, width, height)
 
-            person_index = match_person(face_box, person_boxes)
-            person_id = (
-                f"person_{person_index}"
-                if person_index is not None
-                else f"face_{face_index}"
+            face_box = get_face_box(
+                landmarks,
+                width,
+                height
             )
 
-            head_direction, yaw, pitch, roll = estimate_head_direction(
-                landmarks, width, height
+            # Ignore very small detections
+
+            if (
+                face_box["width"] < MIN_FACE_WIDTH
+                or face_box["height"] < MIN_FACE_HEIGHT
+            ):
+                continue
+
+            # -------------------------------------------------
+            # 3. MATCH FACE WITH YOLO PERSON
+            # -------------------------------------------------
+
+            person_index = match_person(
+                face_box,
+                person_boxes
             )
 
-            ear = calculate_eye_aspect_ratio(landmarks, width, height)
-            eye_status, eye_closed_duration, is_drowsy = update_eye_tracking(
-                person_id, ear
+            if person_index is not None:
+
+                if person_index in matched_person_indices:
+                    continue
+
+                track_id = person_track_ids[person_index]
+
+            else:
+                # Keep face even if YOLO misses the body
+                track_id = -1
+
+            # -------------------------------------------------
+            # 4. FALLBACK ID FOR UNMATCHED FACES
+            # -------------------------------------------------
+
+            if track_id == -1:
+
+                track_id = 100000 + face_index
+                person_id = f"face_{face_index + 1}"
+
+            else:
+
+                person_id = f"person_{track_id}"
+
+            active_track_ids.add(track_id)
+
+            # -------------------------------------------------
+            # 5. HEAD POSE
+            # -------------------------------------------------
+
+            head_direction, yaw, pitch, roll = (
+                estimate_head_direction(
+                    landmarks,
+                    width,
+                    height
+                )
             )
 
-            mouth_ratio = calculate_mouth_ratio(landmarks, width, height)
-            possible_yawn, yawn_duration = update_yawn_tracking(
-                person_id, mouth_ratio
+            # -------------------------------------------------
+            # 6. EYE TRACKING
+            # -------------------------------------------------
+
+            ear = calculate_eye_aspect_ratio(
+                landmarks,
+                width,
+                height
             )
 
-            # Head direction is a gaze approximation, not independent gaze tracking.
+            eye_status, eye_closed_duration, is_drowsy = (
+                update_eye_tracking(
+                    person_id,
+                    ear
+                )
+            )
+
+            # -------------------------------------------------
+            # 7. YAWN TRACKING
+            # -------------------------------------------------
+
+            mouth_ratio = calculate_mouth_ratio(
+                landmarks,
+                width,
+                height
+            )
+
+            possible_yawn, yawn_duration = (
+                update_yawn_tracking(
+                    person_id,
+                    mouth_ratio
+                )
+            )
+
+            # -------------------------------------------------
+            # 8. FACE CROP
+            # -------------------------------------------------
+
+            fx1 = max(0, int(face_box["x"]))
+            fy1 = max(0, int(face_box["y"]))
+
+            fx2 = min(
+                width,
+                fx1 + int(face_box["width"])
+            )
+
+            fy2 = min(
+                height,
+                fy1 + int(face_box["height"])
+            )
+
+            face_crop = frame[fy1:fy2, fx1:fx2]
+
+            if face_crop.size == 0:
+                continue
+
+            # -------------------------------------------------
+            # 9. ATTENTION SCORE CALCULATION
+            # -------------------------------------------------
+
+            attention_result = attention_scorer.update_student(
+                track_id=track_id,
+                face_crop=face_crop,
+                yaw=yaw,
+                pitch=pitch,
+                ear=ear,
+                mar=mouth_ratio
+            )
+
+            if person_index is not None:
+                matched_person_indices.add(person_index)
+
+            # -------------------------------------------------
+            # 10. GAZE DIRECTION
+            # -------------------------------------------------
+
             if "Forward" in head_direction:
                 gaze_direction = "Looking Forward"
+
             elif "Left" in head_direction:
                 gaze_direction = "Looking Left"
+
             elif "Right" in head_direction:
                 gaze_direction = "Looking Right"
+
             elif "Up" in head_direction:
                 gaze_direction = "Looking Up"
+
             elif "Down" in head_direction:
                 gaze_direction = "Looking Down"
+
             else:
                 gaze_direction = "Unknown"
 
+            # -------------------------------------------------
+            # 11. PERSON BOX
+            # -------------------------------------------------
+
             if person_index is not None:
+
                 person_box = person_boxes[person_index]
+
                 person_box_output = {
                     "x": person_box[0],
                     "y": person_box[1],
                     "width": person_box[2] - person_box[0],
                     "height": person_box[3] - person_box[1]
                 }
+
             else:
                 person_box_output = None
 
+            # -------------------------------------------------
+            # 12. FACE OUTPUT
+            # -------------------------------------------------
+
             faces.append({
+
                 "person_id": person_id,
+                "track_id": track_id,
                 "face_detected": True,
+
                 "face_box": face_box,
                 "person_box": person_box_output,
+
                 "head_direction": head_direction,
                 "yaw": round(yaw, 2),
                 "pitch": round(pitch, 2),
                 "roll": round(roll, 2),
+
                 "eye_aspect_ratio": round(ear, 3),
                 "ear": round(ear, 3),
                 "eye_status": eye_status,
-                "eye_closed_duration": round(eye_closed_duration, 2),
+                "eye_closed_duration": round(
+                    eye_closed_duration, 2
+                ),
                 "is_drowsy": is_drowsy,
+
                 "mouth_ratio": round(mouth_ratio, 3),
                 "possible_yawn": possible_yawn,
                 "yawn_duration": round(yawn_duration, 2),
-                "gaze_direction": gaze_direction
+
+                "gaze_direction": gaze_direction,
+
+                "attention_score": attention_result["attention_score"],
+                "frame_score": attention_result["frame_score"],
+                "emotion_score": attention_result["emotion_score"],
+                "gaze_score": attention_result["gaze_score"],
+                "alertness_score": attention_result["alertness_score"],
+                "dominant_emotion": attention_result["dominant_emotion"]
+
             })
 
+    # -----------------------------------------------------
+    # 13. REMOVE LOST TRACKS
+    # -----------------------------------------------------
+
+    attention_scorer.remove_lost_tracks(active_track_ids)
+
+    # -----------------------------------------------------
+    # 14. COUNTS
+    # -----------------------------------------------------
+
     visible_faces = len(faces)
-    faces_not_detected = max(0, total_people - visible_faces)
+
+    total_people = max(
+        yolo_people_detected,
+        visible_faces
+    )
+
+    faces_not_detected = max(
+        0,
+        total_people - visible_faces
+    )
 
     return {
+
         "total_people": total_people,
+
+        "yolo_people_detected": yolo_people_detected,
+
         "visible_faces": visible_faces,
+
         "faces_not_detected": faces_not_detected,
+
         "faces": faces
+
     }
+
+
+# =========================================================
+# TESTING
+# =========================================================
+
+if __name__ == "__main__":
+
+    image = cv2.imread("test_face.jpg")
+
+    if image is None:
+        print("Image not found. Add test_face.jpg to this folder.")
+
+    else:
+        result = analyze_classroom_frame(image)
+
+        print("ATTENTION RESULT:", result)
+
+        print("YOLO PEOPLE:", result["yolo_people_detected"])
+        print("VISIBLE FACES:", result["visible_faces"])
+        print("TOTAL PEOPLE:", result["total_people"])
+        print("FACES NOT DETECTED:", result["faces_not_detected"])

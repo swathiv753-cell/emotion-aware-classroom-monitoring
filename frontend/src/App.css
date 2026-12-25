@@ -861,3 +861,49 @@ tbody tr:hover {
   font-weight: 700;
   border-radius: 4px;
 }
+/* UDL TEACHING RECOMMENDATIONS */
+.udl-section {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+  padding: 22px;
+  margin: 22px 0;
+}
+
+.udl-section h2 {
+  margin: 0 0 6px;
+  color: #172033;
+  font-size: 21px;
+}
+
+.udl-section > p {
+  color: #64748b;
+  font-size: 13px;
+}
+
+.udl-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 18px;
+  margin-top: 14px;
+}
+
+.udl-card span {
+  color: #2563eb;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.udl-card h3 {
+  color: #172033;
+  font-size: 16px;
+  margin: 12px 0 8px;
+}
+
+.udl-card p,
+.udl-card li {
+  color: #475569;
+  font-size: 14px;
+  line-height: 1.6;
+}
